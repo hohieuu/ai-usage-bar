@@ -65,7 +65,7 @@ Leave time (check-in + 9h), checkout popups, request-form slots and WFH slots fr
 **Prerequisites:** Google Chrome, Python 3. SwiftBar is installed for you if missing.
 
 ```bash
-curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors https://raw.githubusercontent.com/hohieuu/ai-usage-bar/2a143d938a0ab7a91730b83577885e09ff46b325/bin/hrs-attendance.1m.py -o "$TMPDIR/hrs-attendance.1m.py" && python3 "$TMPDIR/hrs-attendance.1m.py" --install
+curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors https://raw.githubusercontent.com/hohieuu/ai-usage-bar/bb650034eb2044c3504d87a47a36e8f8386ea91a/bin/hrs-attendance.1m.py -o "$TMPDIR/hrs-attendance.1m.py" && python3 "$TMPDIR/hrs-attendance.1m.py" --install
 ```
 
 A Chrome window opens once: sign in to HRS and it closes itself when synced.
