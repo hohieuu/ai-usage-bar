@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-REPO_RAW="https://raw.githubusercontent.com/hohieuu/ai-usage-bar/main"
+REPO_RAW="https://raw.githubusercontent.com/hohieuu/ai-usage-bar/2a143d938a0ab7a91730b83577885e09ff46b325"
 PLUGIN="hrs-attendance.1m.py"
 LOCAL="$(dirname "${BASH_SOURCE[0]:-}")/../bin/$PLUGIN"
 
