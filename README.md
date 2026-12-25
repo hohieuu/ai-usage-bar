@@ -55,6 +55,25 @@ git clone https://github.com/hohieuu/ai-usage-bar && bash ai-usage-bar/install/c
 </div>
 
 
+<div style="background-color: #2E7D32; padding: 2px; border-radius: 8px; margin: 16px 0;">
+  <div style="background-color: #fff; padding: 16px; border-radius: 6px;">
+
+### HRS Attendance
+
+Leave time (check-in + 9h), checkout popups, request-form slots and WFH slots from hrs.be.com.vn.
+
+**Prerequisites:** Google Chrome, Python 3. SwiftBar is installed for you if missing.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/hohieuu/ai-usage-bar/main/install/hrs-install.sh | bash
+```
+
+A Chrome window opens once: sign in to HRS and it closes itself when synced.
+
+  </div>
+</div>
+
+
 ---
 
 ## What You See
