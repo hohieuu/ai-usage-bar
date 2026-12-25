@@ -39,7 +39,7 @@ PAGE_WAIT = 20
 FORM_SLOTS = 5
 WFH_SLOTS = 2
 WFH_LEAD_DAYS = 2
-EARLY_GRACE_MINUTES = 30
+EARLY_GRACE = dt.timedelta(minutes=30)
 BAR_SEGMENTS = 10
 ALERT_SOUND = "/System/Library/Sounds/Glass.aiff"
 ALERT_SECONDS = 30
@@ -75,7 +75,7 @@ PAGE_SCRIPT = r"""
 (function () {
   var today = '__TODAY__';
   var marker = 'User-Board-AttendanceTable';
-  var fields = ['DATE', 'CODE', 'TIME_START', 'CHECKIN', 'CHECKOUT', 'LATE_MINUTE', 'SOON_MINUTE', 'NO_CHECKIN', 'NO_CHECKOUT', 'NO_CHECKINOUT', 'NO_CHECKINOUT_NUMBER', 'IS_MANUAL_DATE'];
+  var fields = ['DATE', 'CODE', 'TIME_START', 'CHECKIN', 'CHECKOUT', 'NO_CHECKIN', 'NO_CHECKOUT', 'NO_CHECKINOUT', 'NO_CHECKINOUT_NUMBER', 'IS_MANUAL_DATE'];
   var decode = function (text) {
     var area = document.createElement('textarea');
     area.innerHTML = text;
@@ -262,6 +262,10 @@ def span(delta):
     return f"{hours}h {rest:02d}m" if hours else f"{rest}m"
 
 
+def short_date(iso):
+    return f"{iso[8:10]}/{iso[5:7]}"
+
+
 def clock(moment):
     return moment.strftime("%H:%M") if moment else "--:--"
 
@@ -417,16 +421,16 @@ def issue_reason(record):
         parts.append("no check-in")
     if record.get("NO_CHECKOUT") or record.get("NO_CHECKINOUT"):
         parts.append("no check-out")
-    if record.get("LATE_MINUTE"):
-        parts.append(f"late {record['LATE_MINUTE']} min")
-    if (record.get("SOON_MINUTE") or 0) >= EARLY_GRACE_MINUTES:
-        parts.append(f"early {record['SOON_MINUTE']} min")
+    checkin, checkout = parse_time(record.get("CHECKIN")), parse_time(record.get("CHECKOUT"))
+    if checkin and checkout and checkin + WORK_SPAN - checkout >= EARLY_GRACE:
+        parts.append(f"left {span(checkin + WORK_SPAN - checkout)} before 9h")
     return ", ".join(parts)
 
 
 def open_issues(records, today):
     past = (r for r in records if r.get("DATE", "") < today.isoformat() and not r.get("IS_MANUAL_DATE"))
-    return sorted(((r["DATE"][5:], issue_reason(r)) for r in past if issue_reason(r)))
+    flagged = sorted((r for r in past if issue_reason(r)), key=lambda r: r["DATE"])
+    return [(short_date(r["DATE"]), issue_reason(r)) for r in flagged]
 
 
 def forms_used(records):
@@ -564,7 +568,7 @@ def wfh_line(state, today):
     if today > deadline:
         return item(f"{label}  {left} unused, too late to submit", sfimage="house", color=C_DIM)
     color = C_WARN if today == deadline else None
-    return item(f"{label}  {left} left, submit by {deadline.strftime('%a %m-%d')}", sfimage="house", color=color)
+    return item(f"{label}  {left} left, submit by {deadline.strftime('%a %d/%m')}", sfimage="house", color=color)
 
 
 def quota_lines(state, today):
@@ -588,7 +592,7 @@ def detail_lines(day, state):
     if day:
         lines.append(item(f"--Shift: {day.shift}"))
         lines.append(item(f"--Last scan: {clock(day.last_scan)}"))
-    lines.append(item(f"--WFH days used: {', '.join(d[5:] for d in state['wfh']) or 'none'}"))
+    lines.append(item(f"--WFH days used: {', '.join(short_date(d) for d in state['wfh']) or 'none'}"))
     lines.append(item(f"--Last synced: {clock(parse_time(state.get('fetched_at')))}"))
     return lines
 
