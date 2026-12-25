@@ -25,6 +25,8 @@ SWIFTBAR_RELEASE = "https://api.github.com/repos/swiftbar/SwiftBar/releases/late
 LOGIN_AGENT = pathlib.Path.home() / "Library" / "LaunchAgents" / "vn.be.hrs-attendance.swiftbar.plist"
 HRS_ORIGIN = "https://hrs.be.com.vn"
 BOARD_PATH = "/user-board-attendance"
+PROFILE_PATH = "/user-board-profile"
+LEAVE_PATH = "/features/core-app-features-board-objects-widgets/data?ID=1185&module=user&mode=view&object=user-board-profile&board_type=detail&tab=173&name=furlough&_json=1&object_id="
 WORK_SPAN = dt.timedelta(hours=9)
 WARN_BEFORE = dt.timedelta(minutes=15)
 REPEAT_EVERY = dt.timedelta(minutes=10)
@@ -163,6 +165,35 @@ PAGE_SCRIPT = r"""
     while (body.indexOf('&quot;') !== -1 || body.indexOf('&amp;') !== -1) body = decode(body);
     return {records: shiftRecords(body), wfh: wfhDates(body)};
   };
+  var plain = function (text) {
+    while (/&(quot|amp|lt|#039);/.test(text)) text = decode(text);
+    return text;
+  };
+  var fetchText = function (path) {
+    var request = new XMLHttpRequest();
+    request.open('GET', path, false);
+    request.send();
+    return request.status === 200 ? request.responseText : '';
+  };
+  var cell = function (row, name) {
+    var found = row.match(new RegExp('"' + name + '":\\{"html":"([0-9.]+)"'));
+    return found ? Number(found[1]) : null;
+  };
+  var leave = function (year) {
+    try {
+      var owner = plain(fetchText('__PROFILE__')).match(/"object_id":(\d+)/);
+      if (!owner) return null;
+      var table = plain(JSON.parse(fetchText('__LEAVE__' + owner[1])).content);
+      var at = table.indexOf('"detail_year":{"html":"' + year);
+      if (at < 0) return null;
+      var next = table.indexOf('"detail_year":{"html":"', at + 1);
+      var row = table.slice(at, next < 0 ? table.length : next);
+      var left = cell(row, 'furlough_total_closed_more');
+      return left === null ? null : {left: left};
+    } catch (e) {
+      return null;
+    }
+  };
   var hasToday = function (data) {
     return data.records.some(function (record) { return record.DATE === today; });
   };
@@ -173,6 +204,7 @@ PAGE_SCRIPT = r"""
     var next = period(month === 12 ? 1 : month + 1, month === 12 ? year + 1 : year);
     if (next && hasToday(next)) data = next;
   }
+  data.leave = leave(year);
   return JSON.stringify(data);
 })()
 """
@@ -292,6 +324,7 @@ def load_state(today):
         "date": today.isoformat(),
         "records": state.get("records", []),
         "wfh": state.get("wfh", []),
+        "leave": state.get("leave"),
         "fetched_at": None,
         "tried_at": None,
         "error": None,
@@ -358,7 +391,7 @@ def launch_chrome(headless):
 
 
 def page_expression(today):
-    script = PAGE_SCRIPT.strip().replace("__TODAY__", today.isoformat()).replace("__PATH__", BOARD_PATH)
+    script = PAGE_SCRIPT.strip().replace("__TODAY__", today.isoformat()).replace("__PATH__", BOARD_PATH).replace("__PROFILE__", PROFILE_PATH).replace("__LEAVE__", LEAVE_PATH)
     ready = f"location.origin === '{HRS_ORIGIN}' && document.readyState === 'complete'"
     return f"{ready} ? {script} : JSON.stringify({{error: 'login'}})"
 
@@ -415,6 +448,7 @@ def refresh(state, now, headless):
     if "records" in payload:
         state["records"] = payload["records"]
         state["wfh"] = payload.get("wfh", [])
+        state["leave"] = payload.get("leave")
         state["fetched_at"] = stamp(now)
 
 
@@ -604,9 +638,17 @@ def wfh_line(state, today):
     last_day = dt.date.fromisoformat(max(r["DATE"] for r in state["records"]))
     deadline = last_day - dt.timedelta(days=WFH_LEAD_DAYS)
     if today > deadline:
-        return item(f"{label}  {left} unused, too late to submit", sfimage="house", color=C_DIM)
+        return item(f"{label}  {left} unused", sfimage="house")
     color = C_WARN if today == deadline else None
     return item(f"{label}  {left} left, submit by {deadline.strftime('%a %d/%m')}", sfimage="house", color=color)
+
+
+def days(value):
+    return f"{value:g}"
+
+
+def leave_line(leave):
+    return item(f"Leave  {days(leave['left'])} days left", sfimage="sun.max")
 
 
 def quota_lines(state, today):
@@ -620,6 +662,8 @@ def quota_lines(state, today):
     forms_color = C_BAD if left <= 0 or len(issues) > left else C_WARN if left == 1 else None
     lines = [item(f"Forms  {slots(used, FORM_SLOTS)}  {max(left, 0)} left", sfimage="doc.text", color=forms_color)]
     lines.append(wfh_line(state, today))
+    if state.get("leave"):
+        lines.append(leave_line(state["leave"]))
     lines.append(item(f"Valid days: {len(past) - len(issues)} of {len(past)}", sfimage="calendar", color=C_WARN if issues else None))
     lines += [item(f"Submit a form: {date}, {reason}", sfimage="exclamationmark.triangle", color=C_WARN) for date, reason in issues]
     return lines
