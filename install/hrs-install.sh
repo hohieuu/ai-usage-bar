@@ -12,7 +12,7 @@ if [ -f "$LOCAL" ]; then
   SOURCE="$LOCAL"
 else
   SOURCE="$(mktemp -d)/$PLUGIN"
-  curl -fsSL "$REPO_RAW/bin/$PLUGIN" -o "$SOURCE"
+  curl -fsSL --retry 5 --retry-delay 2 "$REPO_RAW/bin/$PLUGIN" -o "$SOURCE"
 fi
 
 python3 "$SOURCE" --install
