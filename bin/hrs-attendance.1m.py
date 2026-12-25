@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
-import base64
 import dataclasses
 import datetime as dt
+import fcntl
 import json
 import os
 import pathlib
 import plistlib
+import select
 import shutil
-import socket
-import struct
 import subprocess
 import sys
 import tempfile
@@ -35,6 +34,8 @@ HEADLESS_POLLS = 8
 HEADLESS_PAUSE = 1.5
 LOGIN_POLLS = 100
 LOGIN_PAUSE = 3
+PIPE_TIMEOUT = 30
+PAGE_WAIT = 20
 FORM_SLOTS = 5
 WFH_SLOTS = 2
 WFH_LEAD_DAYS = 2
@@ -171,71 +172,59 @@ PAGE_SCRIPT = r"""
 
 
 class DevTools:
-    def __init__(self, url):
-        address, _, path = url.partition("://")[2].partition("/")
-        host, _, port = address.partition(":")
-        self.sock = socket.create_connection((host, int(port)), timeout=30)
+    def __init__(self, reader, writer):
+        self.reader = reader
+        self.writer = writer
+        self.buffer = b""
         self.last_id = 0
-        key = base64.b64encode(os.urandom(16)).decode()
-        handshake = (
-            f"GET /{path} HTTP/1.1\r\nHost: {address}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-            f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
-        )
-        self.sock.sendall(handshake.encode())
-        reply = b""
-        while b"\r\n\r\n" not in reply:
-            reply += self.read(1)
-
-    def read(self, size):
-        data = b""
-        while len(data) < size:
-            chunk = self.sock.recv(size - len(data))
-            if not chunk:
-                raise ConnectionError("devtools socket closed")
-            data += chunk
-        return data
-
-    def send(self, text):
-        payload = text.encode()
-        mask = os.urandom(4)
-        size = len(payload)
-        if size < 126:
-            header = bytes([0x81, 0x80 | size])
-        elif size < 65536:
-            header = bytes([0x81, 0x80 | 126]) + struct.pack(">H", size)
-        else:
-            header = bytes([0x81, 0x80 | 127]) + struct.pack(">Q", size)
-        masked = bytes(byte ^ mask[index % 4] for index, byte in enumerate(payload))
-        self.sock.sendall(header + mask + masked)
+        self.session = None
 
     def receive(self):
-        parts = []
-        while True:
-            first, second = self.read(2)
-            opcode, size = first & 0x0F, second & 0x7F
-            if size == 126:
-                size = struct.unpack(">H", self.read(2))[0]
-            elif size == 127:
-                size = struct.unpack(">Q", self.read(8))[0]
-            payload = self.read(size)
-            if opcode == 0x8:
-                raise ConnectionError("devtools socket closed")
-            if opcode in (0x9, 0xA):
-                continue
-            parts.append(payload)
-            if first & 0x80:
-                return b"".join(parts).decode()
+        while b"\0" not in self.buffer:
+            ready, _, _ = select.select([self.reader], [], [], PIPE_TIMEOUT)
+            chunk = os.read(self.reader, 65536) if ready else b""
+            if not chunk:
+                raise ConnectionError("devtools pipe closed")
+            self.buffer += chunk
+        message, _, self.buffer = self.buffer.partition(b"\0")
+        return json.loads(message)
+
+    def send(self, request):
+        data = json.dumps(request).encode() + b"\0"
+        while data:
+            data = data[os.write(self.writer, data):]
 
     def call(self, method, **params):
         self.last_id += 1
-        self.send(json.dumps({"id": self.last_id, "method": method, "params": params}))
+        request = {"id": self.last_id, "method": method, "params": params}
+        if self.session and method.startswith("Runtime."):
+            request["sessionId"] = self.session
+        self.send(request)
         while True:
-            message = json.loads(self.receive())
+            message = self.receive()
             if message.get("id") == self.last_id:
                 return message.get("result", {})
 
+    def attach_page(self):
+        deadline = time.time() + PAGE_WAIT
+        while time.time() < deadline:
+            targets = self.call("Target.getTargets").get("targetInfos", [])
+            page = next((target for target in targets if target.get("type") == "page"), None)
+            if page:
+                self.session = self.call("Target.attachToTarget", targetId=page["targetId"], flatten=True)["sessionId"]
+                return
+            time.sleep(0.3)
+        raise TimeoutError("no devtools page")
+
     def evaluate(self, expression):
         return self.call("Runtime.evaluate", expression=expression, returnByValue=True).get("result", {}).get("value")
+
+    def close(self):
+        for descriptor in (self.reader, self.writer):
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
 
 
 @dataclasses.dataclass
@@ -300,42 +289,38 @@ def load_state(today):
 
 def save_state(state):
     DATA_DIR.mkdir(parents=True, exist_ok=True)
+    DATA_DIR.chmod(0o700)
     STATE_FILE.write_text(json.dumps(state))
-
-
-def free_port():
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        return probe.getsockname()[1]
 
 
 def profile_in_use():
     return subprocess.run(["pgrep", "-f", f"user-data-dir={PROFILE_DIR}"], capture_output=True).returncode == 0
 
 
-def launch_chrome(port, headless):
+def launch_chrome(headless):
     PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+    DATA_DIR.chmod(0o700)
     for name in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
         (PROFILE_DIR / name).unlink(missing_ok=True)
-    command = [CHROME, f"--user-data-dir={PROFILE_DIR}", "--no-first-run", "--no-default-browser-check", f"--remote-debugging-port={port}"]
+    command = [CHROME, f"--user-data-dir={PROFILE_DIR}", "--no-first-run", "--no-default-browser-check", "--remote-debugging-pipe"]
     if headless:
         command += ["--headless=new", "--disable-gpu"]
     command.append(HRS_ORIGIN + BOARD_PATH)
-    return subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    chrome_reads, we_write = os.pipe()
+    we_read, chrome_writes = os.pipe()
 
+    def wire_pipe():
+        source = fcntl.fcntl(chrome_reads, fcntl.F_DUPFD, 10)
+        sink = fcntl.fcntl(chrome_writes, fcntl.F_DUPFD, 10)
+        os.dup2(source, 3)
+        os.dup2(sink, 4)
+        os.close(source)
+        os.close(sink)
 
-def page_socket(port):
-    deadline = time.time() + 20
-    while time.time() < deadline:
-        try:
-            targets = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/json", timeout=3).read())
-        except (OSError, ValueError):
-            targets = []
-        for target in targets:
-            if target.get("type") == "page" and target.get("webSocketDebuggerUrl"):
-                return target["webSocketDebuggerUrl"]
-        time.sleep(0.3)
-    raise TimeoutError("no devtools page")
+    chrome = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=False, preexec_fn=wire_pipe)
+    os.close(chrome_reads)
+    os.close(chrome_writes)
+    return chrome, DevTools(we_read, we_write)
 
 
 def page_expression(today):
@@ -346,10 +331,10 @@ def page_expression(today):
 
 def stop_chrome(chrome, tools):
     try:
-        if tools:
-            tools.call("Browser.close")
+        tools.call("Browser.close")
     except (OSError, ValueError):
         pass
+    tools.close()
     try:
         chrome.wait(timeout=5)
     except subprocess.TimeoutExpired:
@@ -362,12 +347,10 @@ def read_period(today, headless):
     if profile_in_use():
         return {"error": "busy"}
     polls, pause = (HEADLESS_POLLS, HEADLESS_PAUSE) if headless else (LOGIN_POLLS, LOGIN_PAUSE)
-    port = free_port()
-    chrome = launch_chrome(port, headless)
-    tools = None
+    chrome, tools = launch_chrome(headless)
     payload = {"error": "timeout"}
     try:
-        tools = DevTools(page_socket(port))
+        tools.attach_page()
         expression = page_expression(today)
         for _ in range(polls):
             time.sleep(pause)
@@ -516,6 +499,7 @@ def reload_menu():
 
 
 def item(text, **params):
+    text = str(text).replace("|", "/").replace("\n", " ")
     shown = " ".join(f"{key}={value}" for key, value in params.items() if value is not None)
     return f"{text} | {shown}" if shown else text
 
@@ -602,17 +586,19 @@ def quota_lines(state, today):
 def detail_lines(day, state):
     lines = ["Details"]
     if day:
-        lines.append(f"--Shift: {day.shift}")
-        lines.append(f"--Last scan: {clock(day.last_scan)}")
-    lines.append(f"--WFH days used: {', '.join(d[5:] for d in state['wfh']) or 'none'}")
-    lines.append(f"--Last synced: {clock(parse_time(state.get('fetched_at')))}")
+        lines.append(item(f"--Shift: {day.shift}"))
+        lines.append(item(f"--Last scan: {clock(day.last_scan)}"))
+    lines.append(item(f"--WFH days used: {', '.join(d[5:] for d in state['wfh']) or 'none'}"))
+    lines.append(item(f"--Last synced: {clock(parse_time(state.get('fetched_at')))}"))
     return lines
 
 
 def action_lines(day, state):
     run = {"bash": f'"{PLUGIN_PATH}"', "terminal": "false", "refresh": "true"}
     lines = [item("Sync with HRS", sfimage="arrow.clockwise", param1="--sync", **run)]
-    if day and day.checkin and not day.checked_out:
+    if day and day.marked_done:
+        lines.append(item("Undo checked out", sfimage="arrow.uturn.backward", param1="--undo", **run))
+    elif day and day.checkin and not day.checked_out:
         lines.append(item("Mark checked out", sfimage="checkmark.circle", param1="--done", **run))
     muted = state["muted"]
     lines.append(item("Unmute alerts" if muted else "Mute alerts today", sfimage="bell" if muted else "bell.slash", param1="--mute", **run))
@@ -696,6 +682,8 @@ def run_action(args, state, now):
         state["muted"] = not state["muted"]
     if "--done" in args:
         state["done"] = True
+    if "--undo" in args:
+        state["done"] = False
     if "--sync" in args:
         refresh(state, now, headless=False)
     save_state(state)
