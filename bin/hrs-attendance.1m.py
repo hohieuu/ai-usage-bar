@@ -277,6 +277,11 @@ class Day:
     checkin: dt.datetime | None
     last_scan: dt.datetime | None
     marked_done: bool
+    wfh: bool
+
+    @property
+    def home_day(self):
+        return self.wfh and not self.checkin
 
     @property
     def target(self):
@@ -454,14 +459,16 @@ def refresh(state, now, headless):
 
 def today_view(state, today):
     record = next((r for r in state["records"] if r.get("DATE") == today.isoformat()), None)
+    wfh = today.isoformat() in state["wfh"]
     if not record:
-        return None
+        return Day(shift="", shift_start=None, checkin=None, last_scan=None, marked_done=False, wfh=True) if wfh else None
     return Day(
         shift=record.get("CODE") or "",
         shift_start=parse_time(record.get("TIME_START")),
         checkin=parse_time(record.get("CHECKIN")),
         last_scan=parse_time(record.get("CHECKOUT")),
         marked_done=bool(state.get("done")),
+        wfh=wfh,
     )
 
 
@@ -474,7 +481,7 @@ def fetch_interval(day, state):
         return None
     if not state["fetched_at"]:
         return FETCH_RETRY
-    if not day:
+    if not day or day.home_day:
         return FETCH_NO_SHIFT
     if not day.checkin:
         return FETCH_WAITING_CHECKIN
@@ -515,6 +522,8 @@ def in_warning(day, now):
 
 def checkout_alerts(day, now, state):
     sent = state["sent"]
+    if day.home_day:
+        return []
     if not day.checkin:
         if day.shift_start and now >= day.shift_start and "no_checkin" not in sent:
             sent.append("no_checkin")
@@ -595,6 +604,8 @@ def title_line(day, now, state):
         if needs_login(state):
             return item("Sign in", sfimage="person.crop.circle.badge.exclamationmark", color=C_WARN)
         return item("HRS", sfimage="clock", color=C_DIM)
+    if day.home_day:
+        return item("WFH", sfimage="house", color=C_GOOD)
     if not day.checkin:
         started = day.shift_start and now >= day.shift_start
         return item("No check-in", sfimage="exclamationmark.circle", color=C_BAD if started else C_DIM)
@@ -612,6 +623,8 @@ def headline(day, now, state):
         if needs_login(state):
             return "Sign in to HRS", "Choose Sync with HRS below", C_WARN
         return "No shift today", None, None
+    if day.home_day:
+        return "Working from home", "No check-in needed today", C_GOOD
     if not day.checkin:
         started = day.shift_start and now >= day.shift_start
         return "Not checked in", f"Shift {day.shift}", C_BAD if started else None
@@ -671,7 +684,7 @@ def quota_lines(state, today):
 
 def detail_lines(day, state):
     lines = ["Details"]
-    if day:
+    if day and day.shift:
         lines.append(item(f"--Shift: {day.shift}"))
         lines.append(item(f"--Last scan: {clock(day.last_scan)}"))
     lines.append(item(f"--WFH days used: {', '.join(short_date(d) for d in state['wfh']) or 'none'}"))
