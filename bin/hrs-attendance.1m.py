@@ -10,6 +10,7 @@ import pathlib
 import plistlib
 import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -35,7 +36,6 @@ HEADLESS_PAUSE = 1.5
 LOGIN_POLLS = 100
 LOGIN_PAUSE = 3
 PIPE_TIMEOUT = 30
-PAGE_WAIT = 20
 FORM_SLOTS = 5
 WFH_SLOTS = 2
 WFH_LEAD_DAYS = 2
@@ -57,7 +57,6 @@ C_DIM = "#555555,#aaaaaa"
 
 ERROR_HINTS = {
     "login": "Not signed in to HRS, choose Sync with HRS",
-    "busy": "The HRS window is still open, close it and sync again",
     "no_chrome": "Google Chrome is not installed",
     "timeout": "HRS did not answer in time",
     "chrome_error": "Could not start Chrome for HRS",
@@ -69,6 +68,14 @@ on run argv
   set answer to display dialog (item 2 of argv) with title (item 1 of argv) buttons {item 3 of argv, "OK"} default button "OK" giving up after (item 5 of argv) with icon caution
   if button returned of answer is (item 3 of argv) then do shell script quoted form of (item 6 of argv) & " " & (item 4 of argv)
 end run
+"""
+
+FOCUS_SCRIPT = """
+function run(argv) {
+  ObjC.import("AppKit");
+  var app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(parseInt(argv[0]));
+  if (!app.isNil()) app.activateWithOptions(3);
+}
 """
 
 PAGE_SCRIPT = r"""
@@ -177,7 +184,7 @@ class DevTools:
         self.writer = writer
         self.buffer = b""
         self.last_id = 0
-        self.session = None
+        self.sessions = {}
 
     def receive(self):
         while b"\0" not in self.buffer:
@@ -194,30 +201,34 @@ class DevTools:
         while data:
             data = data[os.write(self.writer, data):]
 
-    def call(self, method, **params):
+    def call(self, method, session=None, **params):
         self.last_id += 1
         request = {"id": self.last_id, "method": method, "params": params}
-        if self.session and method.startswith("Runtime."):
-            request["sessionId"] = self.session
+        if session:
+            request["sessionId"] = session
         self.send(request)
         while True:
             message = self.receive()
             if message.get("id") == self.last_id:
                 return message.get("result", {})
 
-    def attach_page(self):
-        deadline = time.time() + PAGE_WAIT
-        while time.time() < deadline:
-            targets = self.call("Target.getTargets").get("targetInfos", [])
-            page = next((target for target in targets if target.get("type") == "page"), None)
-            if page:
-                self.session = self.call("Target.attachToTarget", targetId=page["targetId"], flatten=True)["sessionId"]
-                return
-            time.sleep(0.3)
-        raise TimeoutError("no devtools page")
+    def page_sessions(self):
+        targets = self.call("Target.getTargets").get("targetInfos", [])
+        for target in targets:
+            identifier = target.get("targetId")
+            if target.get("type") != "page":
+                continue
+            if identifier not in self.sessions:
+                self.sessions[identifier] = self.call("Target.attachToTarget", targetId=identifier, flatten=True).get("sessionId")
+            if self.sessions[identifier]:
+                yield self.sessions[identifier]
 
-    def evaluate(self, expression):
-        return self.call("Runtime.evaluate", expression=expression, returnByValue=True).get("result", {}).get("value")
+    def evaluate_pages(self, expression):
+        values = []
+        for session in list(self.page_sessions()):
+            result = self.call("Runtime.evaluate", session=session, expression=expression, returnByValue=True)
+            values.append(result.get("result", {}).get("value"))
+        return [value for value in values if value]
 
     def close(self):
         for descriptor in (self.reader, self.writer):
@@ -297,8 +308,27 @@ def save_state(state):
     STATE_FILE.write_text(json.dumps(state))
 
 
-def profile_in_use():
-    return subprocess.run(["pgrep", "-f", f"user-data-dir={PROFILE_DIR}"], capture_output=True).returncode == 0
+def profile_chrome():
+    found = subprocess.run(["pgrep", "-f", f"^{CHROME} --user-data-dir={PROFILE_DIR}"], capture_output=True, text=True).stdout.split()
+    return int(found[0]) if found else None
+
+
+def is_orphan(pid):
+    return subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)], capture_output=True, text=True).stdout.strip() == "1"
+
+
+def stop_orphan(pid):
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        return
+    deadline = time.time() + 5
+    while time.time() < deadline and profile_chrome() == pid:
+        time.sleep(0.2)
+
+
+def bring_to_front(pid):
+    detach(["osascript", "-l", "JavaScript", "-e", FOCUS_SCRIPT, str(pid)])
 
 
 def launch_chrome(headless):
@@ -348,21 +378,27 @@ def stop_chrome(chrome, tools):
 def read_period(today, headless):
     if not os.path.exists(CHROME):
         return {"error": "no_chrome"}
-    if profile_in_use():
-        return {"error": "busy"}
+    running = profile_chrome()
+    if running and is_orphan(running):
+        stop_orphan(running)
+        running = None
+    if running:
+        if not headless:
+            bring_to_front(running)
+        return None
     polls, pause = (HEADLESS_POLLS, HEADLESS_PAUSE) if headless else (LOGIN_POLLS, LOGIN_PAUSE)
     chrome, tools = launch_chrome(headless)
-    payload = {"error": "timeout"}
+    if not headless:
+        bring_to_front(chrome.pid)
+    payload = {"error": "login"}
     try:
-        tools.attach_page()
         expression = page_expression(today)
         for _ in range(polls):
             time.sleep(pause)
-            payload = json.loads(tools.evaluate(expression) or '{"error": "login"}')
+            answers = [json.loads(value) for value in tools.evaluate_pages(expression)]
+            payload = next((answer for answer in answers if "records" in answer), {"error": "login"})
             if "records" in payload:
                 break
-    except TimeoutError:
-        payload = {"error": "chrome_error"}
     except (OSError, ValueError):
         payload = {"error": "chrome_error" if headless else "login"}
     finally:
@@ -372,6 +408,8 @@ def read_period(today, headless):
 
 def refresh(state, now, headless):
     payload = read_period(now.date(), headless)
+    if payload is None:
+        return
     state["tried_at"] = stamp(now)
     state["error"] = payload.get("error")
     if "records" in payload:
