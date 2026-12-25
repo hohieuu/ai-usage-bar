@@ -700,6 +700,18 @@ def start_at_login():
     LOGIN_AGENT.write_bytes(plistlib.dumps(agent))
 
 
+def swiftbar_running():
+    return subprocess.run(["pgrep", "-x", "SwiftBar"], capture_output=True).returncode == 0
+
+
+def restart_swiftbar():
+    subprocess.run(["pkill", "-x", "SwiftBar"], capture_output=True)
+    deadline = time.time() + 5
+    while time.time() < deadline and swiftbar_running():
+        time.sleep(0.2)
+    subprocess.run(["open", "-a", "SwiftBar"], check=True)
+
+
 def install():
     if not os.path.exists(CHROME):
         sys.exit("Google Chrome is required. Install it, then run this again.")
@@ -712,7 +724,7 @@ def install():
     if str(target.resolve()) != PLUGIN_PATH:
         shutil.copy2(PLUGIN_PATH, target)
     target.chmod(0o755)
-    subprocess.run(["open", "-a", "SwiftBar"], check=True)
+    restart_swiftbar()
     print(f"Installed: {target}")
     print("A Chrome window opens now. Sign in to HRS; the window closes itself once synced.")
     subprocess.run([str(target), "--sync"], check=True)
