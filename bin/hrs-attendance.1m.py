@@ -771,41 +771,45 @@ def next_wfh_day(today):
     return day
 
 
-def wfh_lines(state, today):
-    day = next_wfh_day(today)
-    return [wfh_line(state, today), form_action(f"--Request WFH for {day.strftime('%a %d/%m')}", "wfh", day, sfimage="square.and.pencil")]
-
-
-def leave_lines(leave, today):
-    return [leave_line(leave), form_action("--Request annual leave", "leave", today, sfimage="square.and.pencil")]
-
-
-def issue_lines(record):
-    day = dt.date.fromisoformat(record["DATE"])
-    title = item(f"Submit a form: {short_date(record['DATE'])}, {issue_reason(record)}", sfimage="exclamationmark.triangle", color=C_WARN)
-    return [title] + [form_action(f"--{label}", kind, day, sfimage="square.and.pencil") for kind, label in issue_forms(record)]
-
-
-def wfh_line(state, today):
+def wfh_status(state, today):
     used = len(state["wfh"])
     left = WFH_SLOTS - used
     label = f"WFH  {slots(used, WFH_SLOTS)}"
     if left <= 0:
-        return item(f"{label}  none left", sfimage="house", color=C_DIM)
+        return f"{label}  none left", C_DIM, False
     last_day = dt.date.fromisoformat(max(r["DATE"] for r in state["records"]))
     deadline = last_day - dt.timedelta(days=WFH_LEAD_DAYS)
     if today > deadline:
-        return item(f"{label}  {left} unused", sfimage="house")
-    color = C_WARN if today == deadline else None
-    return item(f"{label}  {left} left, submit by {deadline.strftime('%a %d/%m')}", sfimage="house", color=color)
+        return f"{label}  {left} unused", None, False
+    return f"{label}  {left} left, submit by {deadline.strftime('%a %d/%m')}", C_WARN if today == deadline else None, True
+
+
+def wfh_lines(state, today):
+    text, color, bookable = wfh_status(state, today)
+    if not bookable:
+        return [item(text, sfimage="house", color=color)]
+    day = next_wfh_day(today)
+    request = f"--Request WFH for {day.strftime('%a %d/%m')}"
+    return [form_action(text, "wfh", day, sfimage="house", color=color), form_action(request, "wfh", day, sfimage="square.and.pencil")]
 
 
 def days(value):
     return f"{value:g}"
 
 
-def leave_line(leave):
-    return item(f"Leave  {days(leave['left'])} days left", sfimage="sun.max")
+def leave_lines(leave, today):
+    text = f"Leave  {days(leave['left'])} days left"
+    if leave["left"] <= 0:
+        return [item(text, sfimage="sun.max", color=C_DIM)]
+    return [form_action(text, "leave", today, sfimage="sun.max"), form_action("--Request annual leave", "leave", today, sfimage="square.and.pencil")]
+
+
+def issue_lines(record, can_submit):
+    day = dt.date.fromisoformat(record["DATE"])
+    title = item(f"Submit a form: {short_date(record['DATE'])}, {issue_reason(record)}", sfimage="exclamationmark.triangle", color=C_WARN)
+    if not can_submit:
+        return [title]
+    return [title] + [form_action(f"--{label}", kind, day, sfimage="square.and.pencil") for kind, label in issue_forms(record)]
 
 
 def quota_lines(state, today):
@@ -823,7 +827,7 @@ def quota_lines(state, today):
         lines += leave_lines(state["leave"], today)
     lines.append(item(f"Valid days: {len(past) - len(issues)} of {len(past)}", sfimage="calendar", color=C_WARN if issues else None))
     for record in issues:
-        lines += issue_lines(record)
+        lines += issue_lines(record, left > 0)
     return lines
 
 
