@@ -27,11 +27,26 @@ HRS_ORIGIN = "https://hrs.be.com.vn"
 BOARD_PATH = "/user-board-attendance"
 PROFILE_PATH = "/user-board-profile"
 LEAVE_PATH = "/features/core-app-features-board-objects-widgets/data?ID=1185&module=user&mode=view&object=user-board-profile&board_type=detail&tab=173&name=furlough&_json=1&object_id="
+WFH_FORM = "/apps/approval-absence-absence/add"
+LEAVE_FORM = "/apps/approval-leave-leave/add"
+SCAN_FORM = "/apps/approval-inout-inout/add"
+WFH_REASON = "L\u00e0m vi\u1ec7c t\u1eeb xa"
+LEAVE_REASON = "Ngh\u1ec9 ph\u00e9p n\u0103m"
+SHIFT_FIRST_HALF = "N\u1eeda ca \u0111\u1ea7u"
+SHIFT_SECOND_HALF = "N\u1eeda ca sau"
+SCAN_REASON = "Qu\u00ean ch\u1ea5m c\u00f4ng/ Xin \u0111i tr\u1ec5 - v\u1ec1 s\u1edbm"
+SCAN_IN = "V\u00e0o"
+SCAN_OUT = "Ra"
+FORM_START = "08:30"
+FORM_END = "17:30"
+FORM_CHECKIN = "08:30"
+FORM_CHECKOUT = "18:30"
+FORM_PAUSE = 2
 WORK_SPAN = dt.timedelta(hours=9)
 WARN_BEFORE = dt.timedelta(minutes=15)
 REPEAT_EVERY = dt.timedelta(minutes=10)
 FETCH_RETRY = dt.timedelta(minutes=10)
-FETCH_WAITING_CHECKIN = dt.timedelta(minutes=10)
+FETCH_WAITING_CHECKIN = dt.timedelta(minutes=2)
 FETCH_NO_SHIFT = dt.timedelta(hours=1)
 HEADLESS_POLLS = 8
 HEADLESS_PAUSE = 1.5
@@ -78,6 +93,50 @@ function run(argv) {
   var app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(parseInt(argv[0]));
   if (!app.isNil()) app.activateWithOptions(3);
 }
+"""
+
+FILL_SCRIPT = r"""
+(function () {
+  if (location.origin !== '__ORIGIN__' || document.readyState !== 'complete' || location.pathname !== '__FORM__') return '';
+  if (window.__hrsFill) return window.__hrsFill === 'filling' ? '' : window.__hrsFill;
+  var steps = __STEPS__;
+  var field = function (suffix) {
+    return Array.prototype.filter.call(document.querySelectorAll('input[name], select[name]'), function (node) {
+      return !node.disabled && node.name.slice(-suffix.length) === suffix;
+    })[0];
+  };
+  var choice = function (select, label) {
+    return Array.prototype.filter.call(select.options, function (option) { return label ? option.text.trim() === label : option.value !== ''; })[0];
+  };
+  var usable = function (step) {
+    var target = field(step[0]);
+    if (!target || target.tagName !== 'SELECT') return target || null;
+    return choice(target, step[1]) && target['@plugin:xselect-instance'] ? target : null;
+  };
+  if (!usable(steps[0])) return '';
+  var pause = function (ms) { return new Promise(function (done) { setTimeout(done, ms); }); };
+  var waitFor = async function (step) {
+    for (var tries = 0; tries < 25; tries++) {
+      var target = usable(step);
+      if (target) return target;
+      await pause(200);
+    }
+    throw new Error(step[0]);
+  };
+  window.__hrsFill = 'filling';
+  (async function () {
+    for (var i = 0; i < steps.length; i++) {
+      var target = await waitFor(steps[i]);
+      var widget = target['@plugin:xselect-instance'];
+      target.value = target.tagName === 'SELECT' ? choice(target, steps[i][1]).value : steps[i][1];
+      if (widget) { widget.update(); widget.updateCaret(); }
+      window.jQuery(target).trigger('input').trigger('change').trigger('blur');
+      await pause(400);
+    }
+    window.__hrsFill = 'done';
+  })().catch(function () { window.__hrsFill = 'failed'; });
+  return '';
+})()
 """
 
 PAGE_SCRIPT = r"""
@@ -369,7 +428,7 @@ def bring_to_front(pid):
     detach(["osascript", "-l", "JavaScript", "-e", FOCUS_SCRIPT, str(pid)])
 
 
-def launch_chrome(headless):
+def launch_chrome(headless, path=BOARD_PATH):
     PROFILE_DIR.mkdir(parents=True, exist_ok=True)
     DATA_DIR.chmod(0o700)
     for name in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
@@ -377,7 +436,7 @@ def launch_chrome(headless):
     command = [CHROME, f"--user-data-dir={PROFILE_DIR}", "--no-first-run", "--no-default-browser-check", "--remote-debugging-pipe"]
     if headless:
         command += ["--headless=new", "--disable-gpu"]
-    command.append(HRS_ORIGIN + BOARD_PATH)
+    command.append(HRS_ORIGIN + path)
     chrome_reads, we_write = os.pipe()
     we_read, chrome_writes = os.pipe()
 
@@ -413,13 +472,64 @@ def stop_chrome(chrome, tools):
         chrome.kill()
 
 
-def read_period(today, headless):
-    if not os.path.exists(CHROME):
-        return {"error": "no_chrome"}
+def active_chrome():
     running = profile_chrome()
     if running and is_orphan(running):
         stop_orphan(running)
-        running = None
+        return None
+    return running
+
+
+def long_date(day):
+    return day.strftime("%d/%m/%Y")
+
+
+def form_plan(kind, day):
+    if kind == "wfh":
+        return WFH_FORM, [["[date_start]", long_date(day)], ["[time_start]", FORM_START], ["[time_end]", FORM_END], ["[reason]", WFH_REASON]]
+    if kind == "leave":
+        return LEAVE_FORM, [["reason", LEAVE_REASON], ["[shifts_start]", SHIFT_FIRST_HALF], ["[shifts_end]", SHIFT_SECOND_HALF]]
+    if kind == "in":
+        return SCAN_FORM, [["[date]", long_date(day)], ["[time]", FORM_CHECKIN], ["[type]", SCAN_IN], ["[reason]", SCAN_REASON], ["[shift_id]", ""]]
+    if kind == "out":
+        return SCAN_FORM, [["[date]", long_date(day)], ["[time]", FORM_CHECKOUT], ["[type]", SCAN_OUT], ["[reason]", SCAN_REASON], ["[shift_id]", ""]]
+    raise ValueError(f"unknown form: {kind}")
+
+
+def fill_expression(path, steps):
+    return FILL_SCRIPT.strip().replace("__ORIGIN__", HRS_ORIGIN).replace("__FORM__", path).replace("__STEPS__", json.dumps(steps))
+
+
+def open_form(kind, day):
+    path, steps = form_plan(kind, day)
+    if not os.path.exists(CHROME):
+        return
+    running = active_chrome()
+    if running:
+        bring_to_front(running)
+        return
+    chrome, tools = launch_chrome(False, path)
+    bring_to_front(chrome.pid)
+    expression = fill_expression(path, steps)
+    filled = seen_page = False
+    try:
+        while True:
+            time.sleep(FORM_PAUSE)
+            pages = list(tools.page_sessions())
+            if seen_page and not pages:
+                break
+            seen_page = seen_page or bool(pages)
+            filled = filled or bool(tools.evaluate_pages(expression))
+    except (OSError, ValueError):
+        pass
+    finally:
+        stop_chrome(chrome, tools)
+
+
+def read_period(today, headless):
+    if not os.path.exists(CHROME):
+        return {"error": "no_chrome"}
+    running = active_chrome()
     if running:
         if not headless:
             bring_to_front(running)
@@ -508,8 +618,16 @@ def issue_reason(record):
 
 def open_issues(records, today):
     past = (r for r in records if r.get("DATE", "") < today.isoformat() and not r.get("IS_MANUAL_DATE"))
-    flagged = sorted((r for r in past if issue_reason(r)), key=lambda r: r["DATE"])
-    return [(short_date(r["DATE"]), issue_reason(r)) for r in flagged]
+    return sorted((r for r in past if issue_reason(r)), key=lambda r: r["DATE"])
+
+
+def issue_forms(record):
+    forms = []
+    if record.get("NO_CHECKIN") or record.get("NO_CHECKINOUT"):
+        forms.append(("in", f"Open check-in form, {FORM_CHECKIN}"))
+    if record.get("NO_CHECKOUT") or record.get("NO_CHECKINOUT") or not forms:
+        forms.append(("out", f"Open check-out form, {FORM_CHECKOUT}"))
+    return forms
 
 
 def forms_used(records):
@@ -553,7 +671,7 @@ def form_alerts(now, state):
         return []
     state["sent"].append("forms")
     left = FORM_SLOTS - forms_used(state["records"])
-    days = "; ".join(f"{date} {reason}" for date, reason in issues)
+    days = "; ".join(f"{short_date(r['DATE'])} {issue_reason(r)}" for r in issues)
     return [("HRS: request form needed", f"{days}. {left} of {FORM_SLOTS} form slots left", "Mute today", "--mute")]
 
 
@@ -608,7 +726,7 @@ def title_line(day, now, state):
         return item("WFH", sfimage="house", color=C_GOOD)
     if not day.checkin:
         started = day.shift_start and now >= day.shift_start
-        return item("No check-in", sfimage="exclamationmark.circle", color=C_BAD if started else C_DIM)
+        return item("No check-in", sfimage="exclamationmark.triangle.fill", color=C_BAD if started else C_WARN)
     if day.checked_out:
         return item("Done", sfimage="checkmark.circle", color=C_GOOD)
     if now >= day.target:
@@ -627,7 +745,7 @@ def headline(day, now, state):
         return "Working from home", "No check-in needed today", C_GOOD
     if not day.checkin:
         started = day.shift_start and now >= day.shift_start
-        return "Not checked in", f"Shift {day.shift}", C_BAD if started else None
+        return "Not checked in", f"Shift {day.shift}", C_BAD if started else C_WARN
     since = f"in at {clock(day.checkin)}"
     if day.checked_out:
         return "Checked out", f"Leave time was {clock(day.target)}, {since}", C_GOOD
@@ -640,6 +758,32 @@ def day_meter(day, now):
     ratio = (now - day.checkin) / WORK_SPAN
     color = C_BAD if now >= day.target else C_WARN if in_warning(day, now) else C_GOOD
     return item(f"Day  {bar(ratio)} {min(int(ratio * 100), 100)}%", font="Menlo", size=12, color=color)
+
+
+def form_action(text, kind, day, **params):
+    return item(text, bash=f'"{PLUGIN_PATH}"', param1="--form", param2=kind, param3=day.isoformat(), terminal="false", **params)
+
+
+def next_wfh_day(today):
+    day = today + dt.timedelta(days=WFH_LEAD_DAYS)
+    while day.weekday() > 4:
+        day += dt.timedelta(days=1)
+    return day
+
+
+def wfh_lines(state, today):
+    day = next_wfh_day(today)
+    return [wfh_line(state, today), form_action(f"--Request WFH for {day.strftime('%a %d/%m')}", "wfh", day, sfimage="square.and.pencil")]
+
+
+def leave_lines(leave, today):
+    return [leave_line(leave), form_action("--Request annual leave", "leave", today, sfimage="square.and.pencil")]
+
+
+def issue_lines(record):
+    day = dt.date.fromisoformat(record["DATE"])
+    title = item(f"Submit a form: {short_date(record['DATE'])}, {issue_reason(record)}", sfimage="exclamationmark.triangle", color=C_WARN)
+    return [title] + [form_action(f"--{label}", kind, day, sfimage="square.and.pencil") for kind, label in issue_forms(record)]
 
 
 def wfh_line(state, today):
@@ -674,11 +818,12 @@ def quota_lines(state, today):
     left = FORM_SLOTS - used
     forms_color = C_BAD if left <= 0 or len(issues) > left else C_WARN if left == 1 else None
     lines = [item(f"Forms  {slots(used, FORM_SLOTS)}  {max(left, 0)} left", sfimage="doc.text", color=forms_color)]
-    lines.append(wfh_line(state, today))
+    lines += wfh_lines(state, today)
     if state.get("leave"):
-        lines.append(leave_line(state["leave"]))
+        lines += leave_lines(state["leave"], today)
     lines.append(item(f"Valid days: {len(past) - len(issues)} of {len(past)}", sfimage="calendar", color=C_WARN if issues else None))
-    lines += [item(f"Submit a form: {date}, {reason}", sfimage="exclamationmark.triangle", color=C_WARN) for date, reason in issues]
+    for record in issues:
+        lines += issue_lines(record)
     return lines
 
 
@@ -796,7 +941,9 @@ def run_action(args, state, now):
     if "--undo" in args:
         state["done"] = False
     if "--sync" in args:
-        refresh(state, now, headless=False)
+        refresh(state, now, headless=True)
+        if state["error"]:
+            refresh(state, now, headless=False)
     save_state(state)
     reload_menu()
 
@@ -804,6 +951,12 @@ def run_action(args, state, now):
 def main(args):
     if "--install" in args:
         install()
+        return
+    if args[:1] == ["--form"] and len(args) == 3:
+        detach([PLUGIN_PATH, "--open-form", *args[1:]])
+        return
+    if args[:1] == ["--open-form"] and len(args) == 3:
+        open_form(args[1], dt.date.fromisoformat(args[2]))
         return
     now = dt.datetime.now().replace(microsecond=0)
     state = load_state(now.date())
