@@ -1,13 +1,21 @@
 #!/usr/bin/env python3
+"""
+Install or update: python3 hrs-attendance.1m.py --install
+See how each day was counted: python3 hrs-attendance.1m.py --explain-streak
+"""
 from __future__ import annotations
 
+import base64
 import dataclasses
 import datetime as dt
 import fcntl
+import hashlib
 import json
 import os
 import pathlib
 import plistlib
+import random
+import re
 import select
 import shutil
 import signal
@@ -58,6 +66,12 @@ WFH_SLOTS = 2
 WFH_LEAD_DAYS = 2
 EARLY_GRACE = dt.timedelta(minutes=30)
 BAR_SEGMENTS = 10
+MESSAGE_EVERY = dt.timedelta(minutes=30)
+BANNER_MARKS = (25, 50, 75)
+HISTORY_PERIODS = 12
+# HRS files these under a day's "applications" although nobody requested anything.
+NOT_REQUESTS = {"process", "checks", "holiday"}
+LEAVE_KEYS = re.compile(r"leave|furlough|vacation", re.IGNORECASE)
 ALERT_SOUND = "/System/Library/Sounds/Glass.aiff"
 ALERT_SECONDS = 30
 DATA_DIR = pathlib.Path.home() / ".hrs-attendance-bar"
@@ -78,6 +92,181 @@ ERROR_HINTS = {
     "timeout": "HRS did not answer in time",
     "chrome_error": "Could not start Chrome for HRS",
 }
+
+# (from this % of the day, messages). The highest band already reached is used.
+DAY_MESSAGES = [
+    (0, [
+        "Người đã tới công ty, hồn còn kẹt ở ngã tư.",
+        "Đang bật mode nhân viên... 3%",
+        "Mục tiêu hôm nay: tỏ vẻ bận rộn",
+        "Sắp cúi từn òi",
+        "Thân ở văn phòng, tâm ở trên giường.",
+    ]),
+    (10, [
+        "Cà phê đã vào, deadline chưa ra.",
+        "Mở 14 cái tab cũng tính là làm việc.",
+        "'Họp nhanh 5 phút' là truyện cổ tích.",
+        "Máy em chạy bình thường mà anh?",
+        "Đang nóng máy, như con Wave đời 2005.",
+    ]),
+    (25, [
+        "Trưa nay ăn năng hối lỗi",
+        "Bụng vừa gửi lời mời họp khẩn.",
+        "Đang tập trung cao độ... nghĩ về cơm tấm.",
+        "Xong 25% công việc, hết 100% năng lượng.",
+        "Ai đặt trà sữa thì cho em ké với.",
+    ]),
+    (40, [
+        "Căng da bụng, chùng da mắt.",
+        "Chấm công HRS chưa ta...?",
+        "Ngủ mà mở mắt thì gọi là thiền.",
+        "Gần nửa đường rồi, quay đầu cũng không kịp.",
+        "Cuộc họp này đáng lẽ là một cái email.",
+    ]),
+    (55, [
+        "Đã qua nửa ngày, toán học đứng về phía bạn.",
+        "Trà đá không giải quyết được bug, nhưng cứ uống đi.",
+        "Đang chạy bằng cà phê và niềm tin.",
+        "Sếp đi ngang! Alt+Tab!",
+        "Đừng refactor giờ này. Xin đấy.",
+    ]),
+    (75, [
+        "Đừng eye contact với sếp!",
+        "Việc gấp giờ này là việc của ngày mai.",
+        "Bắt đầu thì muộn, về thì sớm. Hoàn hảo.",
+        "Nút 'Về nhà' đang tải...",
+        "Hôm nay cố gắng, ngày mai cố gắng sau.",
+    ]),
+    (90, [
+        "Bắt đầu nghi thức dọn balo trong im lặng.",
+        "Trốn đi, sắp có người 'Ủa em...'",
+        "Đừng mở tin nhắn Teams đó. Nó biết bạn sắp về.",
+        "Deploy giờ này là mở đầu phim kinh dị.",
+        "Giày đã mang, máy sắp gập, hồn đã về tới nhà.",
+    ]),
+]
+OVERTIME_MESSAGES = [
+    "Ủa chưa về nữa hả bà?",
+    "Hết gói dùng thử công việc. Xin mời về.",
+    "Công ty là nhà, we are family",
+    "Về đi, cơm nguội rồi.",
+    "Cái giường vừa đăng tin tìm người thân.",
+]
+DONE_MESSAGES = [
+    "Tự do rồi! Đừng nghĩ tới ngày mai.",
+    "Bạn đã sống sót. Miễn bình luận.",
+    "Đã gỡ cài đặt chế độ làm việc.",
+    "Giờ kẹt xe mới là công việc chính.",
+]
+WFH_MESSAGES = [
+    "Trên sơ mi, dưới quần đùi.",
+    "Đi làm mất 11 bước chân mà vẫn suýt trễ.",
+    "Tủ lạnh không phải stakeholder. Đừng ghé nữa.",
+    "Bạn đang tắt mic. Vậy cũng tốt.",
+    "Dress code hôm nay: tắt camera.",
+]
+WAITING_MESSAGES = [
+    "HRS nghĩ bạn chỉ là truyền thuyết.",
+    "Chưa thấy check-in. Người hay ma vậy?",
+    "Máy chấm công nhớ khuôn mặt bạn.",
+    "Quên chấm công là quên tiền đó.",
+]
+OFF_MESSAGES = [
+    "Hôm nay không có ca. Mở cái này làm gì?",
+    "KPI hôm nay: nằm ngang.",
+    "Không có việc gì làm. Hãy làm thật tốt.",
+    "Gập máy lại, từ từ lùi ra xa.",
+]
+LEAVE_MESSAGES = [
+    "Đang nghỉ phép! Không ai làm gì được bạn.",
+    "Người dùng hiện ngoài vùng phủ sóng.",
+    "Mất streak, nhưng đáng.",
+]
+BANNER_TITLES = {25: "Xong 25% rồi", 50: "Nửa đường rồi", 75: "Sắp xong rồi"}
+
+# (from this many working days, remark)
+STREAK_REMARKS = [
+    (0, "mới nghỉ về, tươi bất thường"),
+    (5, "Chưa nghỉ 1 tuần rồi, ráng được"),
+    (10, "Lâu rồi chưa đi đâu nhỉ?"),
+    (20, "Đã thành nội thất văn phòng"),
+    (40, "Số phép còn lại đã biến thành phép thuật"),
+    (60, "Bộ...công ty làm đã lắm hả?"),
+    (90, "làm ơn ra ngoài chạm cỏ"),
+    (130, "trùm cuối chấm công"),
+]
+
+# (from this many working days, text color, number color, effect)
+# "light,dark" color pairs only work on tiers without an effect.
+# SwiftBar cannot mix exact colors or draw effects in text, so tiers with an effect are drawn as an image.
+STREAK_STYLES = [
+    (0, "#00d13b", "#00d13b", None),
+    (11, "#0041c2,#4d8dff", "#0041c2,#4d8dff", None),
+    (21, "#fa1414", "#fa1414", "flame"),
+    (31, "#875692", "#875692", "glow"),
+    (61, "#fec200", "#1067b4", "plain"),
+]
+STREAK_AWARD_FROM = 61
+STREAK_AWARD = "nominated employee of the year"
+STREAK_SWAP_HOURS = 2
+
+# argv: output file, number, text, text color, number color, effect. Draws a 2x PNG with AppKit.
+STREAK_SCRIPT = """
+function run(argv) {
+  ObjC.import("AppKit");
+  var color = function (hex, alpha) {
+    var part = function (at) { return parseInt(hex.substr(at, 2), 16) / 255; };
+    return $.NSColor.colorWithSRGBRedGreenBlueAlpha(part(1), part(3), part(5), alpha);
+  };
+  var font = $.NSFont.boldSystemFontOfSize(13);
+  var line = function (shadow) {
+    var out = $.NSMutableAttributedString.alloc.init;
+    [["\U0001f525 ", argv[3]], [argv[1] + " ", argv[4]], [argv[2], argv[3]]].forEach(function (part) {
+      var piece = $.NSMutableAttributedString.alloc.init;
+      piece.replaceCharactersInRangeWithString($.NSMakeRange(0, 0), part[0]);
+      var all = $.NSMakeRange(0, piece.length);
+      piece.addAttributeValueRange($.NSFontAttributeName, font, all);
+      piece.addAttributeValueRange($.NSForegroundColorAttributeName, color(part[1], 1), all);
+      if (shadow) piece.addAttributeValueRange($.NSShadowAttributeName, shadow, all);
+      out.appendAttributedString(piece);
+    });
+    return out;
+  };
+  var shadow = function (hex, alpha, blur, rise) {
+    var made = $.NSShadow.alloc.init;
+    made.shadowColor = color(hex, alpha);
+    made.shadowBlurRadius = blur;
+    made.shadowOffset = $.NSMakeSize(0, rise);
+    return made;
+  };
+  var layers = {
+    flame: [["#ff5a00", 0.9, 6, 4], ["#ff8c00", 0.9, 4, 3], ["#ffd000", 0.9, 2, 1.5]],
+    glow: [["#c77dff", 0.8, 7, 0], ["#f3e0ff", 1, 3, 0], ["#f3e0ff", 1, 2, 0]],
+    plain: []
+  }[argv[5]];
+  var size = line(null).size;
+  var side = argv[5] === "plain" ? 0 : 8, below = 7, height = 32, scale = 2;
+  var width = Math.ceil(size.width) + side * 2;
+  var rep = $.NSBitmapImageRep.alloc.initWithBitmapDataPlanesPixelsWidePixelsHighBitsPerSampleSamplesPerPixelHasAlphaIsPlanarColorSpaceNameBytesPerRowBitsPerPixel(
+    null, width * scale, height * scale, 8, 4, true, false, $.NSCalibratedRGBColorSpace, 0, 0);
+  rep = rep.bitmapImageRepByRetaggingWithColorSpace($.NSColorSpace.sRGBColorSpace);
+  rep.size = $.NSMakeSize(width, height);
+  $.NSGraphicsContext.saveGraphicsState;
+  $.NSGraphicsContext.setCurrentContext($.NSGraphicsContext.graphicsContextWithBitmapImageRep(rep));
+  var spot = $.NSMakePoint(side, below);
+  layers.forEach(function (layer) { line(shadow.apply(null, layer)).drawAtPoint(spot); });
+  line(null).drawAtPoint(spot);
+  $.NSGraphicsContext.restoreGraphicsState;
+  var png = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $.NSDictionary.dictionary);
+  if (!png.writeToFileAtomically(argv[0], true)) throw new Error("could not write image");
+}
+"""
+
+BANNER_SCRIPT = """
+on run argv
+  display notification (item 2 of argv) with title (item 1 of argv)
+end run
+"""
 
 ALERT_SCRIPT = """
 on run argv
@@ -218,11 +407,30 @@ PAGE_SCRIPT = r"""
     }
     return Object.keys(dates).sort();
   };
+  var applications = function (body) {
+    var dates = {}, key = '"applications":', at = -1;
+    while ((at = body.indexOf(key, at + 1)) !== -1) {
+      if (body[at + key.length] !== '{') continue;
+      var apps = parseAt(body, at + key.length);
+      var dateAt = body.lastIndexOf('"DATE":"', at);
+      if (!apps || dateAt < 0) continue;
+      var date = body.substr(dateAt + 8, 10);
+      Object.keys(apps).forEach(function (name) {
+        var value = apps[name];
+        if (!value || typeof value !== 'object' || !Object.keys(value).length) return;
+        dates[date] = dates[date] || [];
+        if (dates[date].indexOf(name) < 0) dates[date].push(name);
+      });
+    }
+    return dates;
+  };
   var period = function (month, year) {
     var body = boardBody(month, year);
     if (body === null) return null;
     while (body.indexOf('&quot;') !== -1 || body.indexOf('&amp;') !== -1) body = decode(body);
-    return {records: shiftRecords(body), wfh: wfhDates(body)};
+    // Wi-Fi scans carry an HTML hint whose unescaped quotes break JSON parsing of that whole day.
+    body = body.replace(/<elem name='hint' data-props='[^']*'>/g, '');
+    return {records: shiftRecords(body), wfh: wfhDates(body), apps: applications(body), period: [year, month]};
   };
   var plain = function (text) {
     while (/&(quot|amp|lt|#039);/.test(text)) text = decode(text);
@@ -256,6 +464,7 @@ PAGE_SCRIPT = r"""
   var hasToday = function (data) {
     return data.records.some(function (record) { return record.DATE === today; });
   };
+  /*MAIN*/
   var year = Number(today.slice(0, 4)), month = Number(today.slice(5, 7));
   var data = period(month, year);
   if (data === null) return JSON.stringify({error: 'login'});
@@ -389,6 +598,9 @@ def load_state(today):
         "records": state.get("records", []),
         "wfh": state.get("wfh", []),
         "leave": state.get("leave"),
+        "apps": state.get("apps", {}),
+        "history": state.get("history", {}),
+        "history_on": state.get("history_on"),
         "fetched_at": None,
         "tried_at": None,
         "error": None,
@@ -454,8 +666,14 @@ def launch_chrome(headless, path=BOARD_PATH):
     return chrome, DevTools(we_read, we_write)
 
 
-def page_expression(today):
-    script = PAGE_SCRIPT.strip().replace("__TODAY__", today.isoformat()).replace("__PATH__", BOARD_PATH).replace("__PROFILE__", PROFILE_PATH).replace("__LEAVE__", LEAVE_PATH)
+def history_expression(today, year, month):
+    helpers = PAGE_SCRIPT[:PAGE_SCRIPT.index("/*MAIN*/")]
+    script = f"{helpers} return JSON.stringify(period({month}, {year}) || {{error: 'login'}}); }})()"
+    return page_expression(today, script)
+
+
+def page_expression(today, script=PAGE_SCRIPT):
+    script = script.strip().replace("__TODAY__", today.isoformat()).replace("__PATH__", BOARD_PATH).replace("__PROFILE__", PROFILE_PATH).replace("__LEAVE__", LEAVE_PATH)
     ready = f"location.origin === '{HRS_ORIGIN}' && document.readyState === 'complete'"
     return f"{ready} ? {script} : JSON.stringify({{error: 'login'}})"
 
@@ -526,7 +744,65 @@ def open_form(kind, day):
         stop_chrome(chrome, tools)
 
 
-def read_period(today, headless):
+def classify(data, today):
+    """Map each date up to today to "leave" or "work"; other days (weekends, holidays) are left out."""
+    apps = data.get("apps") or {}
+    wfh = set(data.get("wfh") or [])
+    days = {date: "work" for date in wfh}
+    for record in data.get("records") or []:
+        date = record["DATE"]
+        scanned = record.get("CHECKIN") or record.get("CHECKOUT")
+        names = set(apps.get(date, []))
+        if "holiday" in names and not scanned:
+            continue
+        explained = record.get("IS_MANUAL_DATE") or issue_reason(record) or names - NOT_REQUESTS or date in wfh
+        if date == today.isoformat():
+            if scanned:
+                days[date] = "work"
+        else:
+            days[date] = "work" if scanned or explained else "leave"
+    for date, names in apps.items():
+        if any(LEAVE_KEYS.search(name) for name in names):
+            days[date] = "leave"
+    return {date: kind for date, kind in days.items() if date <= today.isoformat()}
+
+
+def read_history(tools, payload, today):
+    """Walk back one pay period at a time until a leave day turns up. None if HRS stops answering."""
+    days = {}
+    year, month = payload["period"]
+    found = classify(payload, today)
+    for _ in range(HISTORY_PERIODS):
+        if "leave" in found.values():
+            break
+        year, month = (year - 1, 12) if month == 1 else (year, month - 1)
+        answers = [json.loads(value) for value in tools.evaluate_pages(history_expression(today, year, month))]
+        data = next((answer for answer in answers if "records" in answer), None)
+        if data is None:
+            return None
+        if not data["records"] and not data["apps"]:
+            break
+        found = classify(data, today)
+        days.update(found)
+    return days
+
+
+def streak(state, today):
+    """Working days since the last leave day, and that day's date (None if none was found)."""
+    days = {**state.get("history", {}), **classify(state, today)}
+    count = 0
+    for date in sorted(days, reverse=True):
+        if days[date] == "leave":
+            return count, date
+        count += 1
+    return count, None
+
+
+def on_leave(state, today):
+    return streak(state, today)[1] == today.isoformat()
+
+
+def read_period(today, headless, want_history=False):
     if not os.path.exists(CHROME):
         return {"error": "no_chrome"}
     running = active_chrome()
@@ -547,6 +823,11 @@ def read_period(today, headless):
             payload = next((answer for answer in answers if "records" in answer), {"error": "login"})
             if "records" in payload:
                 break
+        if want_history and "records" in payload:
+            try:
+                payload["history"] = read_history(tools, payload, today)
+            except (OSError, ValueError):
+                pass
     except (OSError, ValueError):
         payload = {"error": "chrome_error" if headless else "login"}
     finally:
@@ -554,8 +835,9 @@ def read_period(today, headless):
     return payload
 
 
-def refresh(state, now, headless):
-    payload = read_period(now.date(), headless)
+def refresh(state, now, headless, force_history=False):
+    want_history = force_history or state.get("history_on") != now.date().isoformat()
+    payload = read_period(now.date(), headless, want_history)
     if payload is None:
         return
     state["tried_at"] = stamp(now)
@@ -564,6 +846,10 @@ def refresh(state, now, headless):
         state["records"] = payload["records"]
         state["wfh"] = payload.get("wfh", [])
         state["leave"] = payload.get("leave")
+        state["apps"] = payload.get("apps", {})
+        if payload.get("history") is not None:
+            state["history"] = payload["history"]
+            state["history_on"] = now.date().isoformat()
         state["fetched_at"] = stamp(now)
 
 
@@ -695,6 +981,106 @@ def detach(command):
 def notify(title, body, button, action):
     detach(["afplay", ALERT_SOUND])
     detach(["osascript", "-e", ALERT_SCRIPT, title, body, button, action, str(ALERT_SECONDS), PLUGIN_PATH])
+
+
+def progress(day, now):
+    return (now - day.checkin) / WORK_SPAN * 100
+
+
+def day_messages(percent):
+    return [messages for start, messages in DAY_MESSAGES if percent >= start or start == 0][-1]
+
+
+def message_pool(day, now, state):
+    if on_leave(state, now.date()) and not (day and day.checkin):
+        return LEAVE_MESSAGES
+    if not day:
+        return OFF_MESSAGES
+    if day.home_day:
+        return WFH_MESSAGES
+    if not day.checkin:
+        return WAITING_MESSAGES
+    if day.checked_out:
+        return DONE_MESSAGES
+    if now >= day.target:
+        return OVERTIME_MESSAGES
+    return day_messages(progress(day, now))
+
+
+def daily_message(day, now, state):
+    """A joke that changes every MESSAGE_EVERY, without repeating until its pool runs out."""
+    pool = list(message_pool(day, now, state))
+    random.Random(f"{now.date()} {pool[0]}").shuffle(pool)
+    minutes = now.hour * 60 + now.minute
+    return pool[minutes // int(MESSAGE_EVERY.total_seconds() // 60) % len(pool)]
+
+
+def progress_banner(day, now, state):
+    """Title and joke for a newly passed milestone; milestones missed while asleep are skipped."""
+    if state["muted"] or not day or not day.checkin or day.checked_out or now >= day.target:
+        return None
+    reached = [mark for mark in BANNER_MARKS if progress(day, now) >= mark]
+    if not reached or f"mark{reached[-1]}" in state["sent"]:
+        return None
+    state["sent"] += [f"mark{mark}" for mark in reached if f"mark{mark}" not in state["sent"]]
+    return f"{BANNER_TITLES[reached[-1]]}, về lúc {clock(day.target)}", daily_message(day, now, state)
+
+
+def streak_style(count):
+    return [style[1:] for style in STREAK_STYLES if count >= style[0]][-1]
+
+
+def streak_text(count, now):
+    """From STREAK_AWARD_FROM days on, the wording alternates every STREAK_SWAP_HOURS."""
+    if count >= STREAK_AWARD_FROM and now.hour // STREAK_SWAP_HOURS % 2:
+        return STREAK_AWARD
+    return f"working {'day' if count == 1 else 'days'} without leave"
+
+
+def streak_image(number, text, color, number_color, effect):
+    """Base64 PNG of the streak line, drawn once per look and then reused. None if drawing fails."""
+    look = [number, text, color, number_color, effect]
+    key = hashlib.sha256(json.dumps([STREAK_SCRIPT, *look]).encode()).hexdigest()[:16]
+    target = DATA_DIR / f"streak-{key}.png"
+    try:
+        if not target.exists():
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            for old in DATA_DIR.glob("streak-*.png"):
+                old.unlink(missing_ok=True)
+            command = ["osascript", "-l", "JavaScript", "-e", STREAK_SCRIPT, str(target), *look]
+            subprocess.run(command, capture_output=True, timeout=10, check=True)
+        return base64.b64encode(target.read_bytes()).decode()
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def streak_title(count, last, now):
+    number = f"{count}{'' if last else '+'}"
+    text = streak_text(count, now)
+    color, number_color, effect = streak_style(count)
+    image = streak_image(number, text, color, number_color, effect) if effect else None
+    if image:
+        return item("", image=image)
+    return item(f"\U0001f525 {number} {text}", color=color)
+
+
+def streak_lines(state, now):
+    today = now.date()
+    if not state.get("history_on"):
+        return [item("\U0001f525 Sync with HRS to count your streak", color=C_DIM)]
+    count, last = streak(state, today)
+    if last == today.isoformat():
+        return [item("\U0001f525 0, enjoy your leave", color=streak_style(0)[0])]
+    remark = [text for start, text in STREAK_REMARKS if count >= start][-1]
+    since = f"Last leave: {dt.date.fromisoformat(last).strftime('%a %d/%m/%Y')}" if last else f"No leave found in the last {HISTORY_PERIODS} pay periods"
+    return [streak_title(count, last, now), item(f"--{since}"), item(f"--Status: {remark}")]
+
+
+def explain_streak(state, today):
+    apps = {**state.get("apps", {})}
+    for date, kind in sorted({**state.get("history", {}), **classify(state, today)}.items()):
+        print(date, kind, ", ".join(apps.get(date, [])))
+    print("streak, last leave:", streak(state, today))
 
 
 def reload_menu():
@@ -859,12 +1245,14 @@ def render(day, now, state):
     lines = [title_line(day, now, state), "---", item(title, size=15, color=color)]
     if subtitle:
         lines.append(item(subtitle, size=12, color=C_DIM))
+    if not needs_login(state):
+        lines.append(item(daily_message(day, now, state), sfimage="quote.bubble", size=12))
     if state["error"] and not needs_login(state):
         lines.append(item(ERROR_HINTS.get(state["error"], state["error"]), sfimage="wifi.exclamationmark", color=C_BAD))
     lines.append("---")
     if day and day.checkin:
         lines.append(day_meter(day, now))
-    lines += [*quota_lines(state, now.date()), "---", *detail_lines(day, state), "---", *action_lines(day, state)]
+    lines += [*streak_lines(state, now), *quota_lines(state, now.date()), "---", *detail_lines(day, state), "---", *action_lines(day, state)]
     return lines
 
 
@@ -928,6 +1316,12 @@ def install():
     folder.mkdir(parents=True, exist_ok=True)
     target = folder / PLUGIN_NAME
     if str(target.resolve()) != PLUGIN_PATH:
+        if target.exists():
+            # Kept outside the plugin folder: SwiftBar runs every file in there.
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            backup = DATA_DIR / f"{PLUGIN_NAME}.{dt.datetime.now():%Y%m%d-%H%M%S}.bak"
+            shutil.copy2(target, backup)
+            print(f"Previous plugin saved to {backup}")
         shutil.copy2(PLUGIN_PATH, target)
     target.chmod(0o755)
     restart_swiftbar()
@@ -945,9 +1339,9 @@ def run_action(args, state, now):
     if "--undo" in args:
         state["done"] = False
     if "--sync" in args:
-        refresh(state, now, headless=True)
+        refresh(state, now, headless=True, force_history=True)
         if state["error"]:
-            refresh(state, now, headless=False)
+            refresh(state, now, headless=False, force_history=True)
     save_state(state)
     reload_menu()
 
@@ -964,6 +1358,9 @@ def main(args):
         return
     now = dt.datetime.now().replace(microsecond=0)
     state = load_state(now.date())
+    if "--explain-streak" in args:
+        explain_streak(state, now.date())
+        return
     if args:
         run_action(args, state, now)
         return
@@ -972,6 +1369,9 @@ def main(args):
     day = today_view(state, now.date())
     for alert in due_alerts(day, now, state):
         notify(*alert)
+    banner = progress_banner(day, now, state)
+    if banner:
+        detach(["osascript", "-e", BANNER_SCRIPT, *banner])
     save_state(state)
     print("\n".join(render(day, now, state)))
 
