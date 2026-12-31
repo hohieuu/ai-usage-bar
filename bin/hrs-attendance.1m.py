@@ -184,6 +184,34 @@ LEAVE_MESSAGES = [
 ]
 BANNER_TITLES = {25: "Xong 25% rồi", 50: "Nửa đường rồi", 75: "Sắp xong rồi"}
 
+# Checkout popups: (title, joke, button that marks you as checked out, button that only closes).
+# {minutes} is the real number of minutes left.
+SOON_POPUPS = [
+    ("Sắp được thả òi", "Ai rủ họp giờ này là người xấu.", "Tui về rồi", "Trốn họp đây"),
+    ("{minutes} phút cuối cùng", "Từ giờ tới lúc về, mình chỉ diễn thôi nha.", "Hạ màn, về rồi", "Diễn tiếp"),
+    ("Alo alo", "Đi vệ sinh một vòng là vừa đẹp.", "Đi luôn rồi", "Đi liền"),
+    ("Thông báo khẩn", "Đừng nhận thêm việc. Nhắc lại: ĐỪNG NHẬN THÊM VIỆC.", "Về rồi, khỏi giao", "Đã rõ!"),
+]
+LAST_POPUPS = [
+    ("Dọn đồ đi bà", "Nhẹ tay thôi, kéo khoá to quá sếp nghe.", "Dọn xong, về rồi", "Kéo nhẹ nè"),
+    ("Chuẩn bị cất cánh", "Quý khách vui lòng gập laptop và dựng thẳng lưng ghế.", "Đã cất cánh", "Đã thắt dây an toàn"),
+    ("Giữ bình tĩnh", "Mặt nghiêm túc lên, đừng để lộ là đang vui.", "Về rồi, cười được rồi", "Mặt lạnh như tiền"),
+    ("Chìa khoá, thẻ xe", "Ủa cất đâu giờ kiếm không ra rồi bà?", "Thấy rồi, về rồi", "Đang kiếm"),
+]
+TIME_UP_POPUPS = [
+    ("Hết giờ!", "Bỏ chuột xuống, hai tay giơ lên, từ từ đi ra cửa.", "Đã ra tới cửa", "Cho xin 5 phút"),
+    ("Được thả òi", "Chạy đi bà, đừng quay đầu lại.", "Chạy rồi", "Đang mang giày"),
+    ("Ê khoan", "Chấm công chưa? Làm 9 tiếng mà quên chấm là đi chơi á.", "Chấm rồi nha", "Ấy chết, quên!"),
+    ("Nhiệm vụ hệ thống", "Bạn đã sống sót qua 9 tiếng làm việc, mà có chắc là làm việc hong á.", "Hoàn thành, về rồi", "Hong chắc lắm"),
+    ("Về nhà thôi", "Công ty không có trộm đâu, khỏi ở lại canh.", "Về rồi", "Canh thêm xíu"),
+]
+# (name, earliest, latest, give up, popups), in minutes left. Each shows once a day, at a random minute
+# from earliest to latest. If the Mac slept through it, it still shows until "give up" minutes are left.
+EARLY_POPUPS = [
+    ("soon", 30, 20, 17, SOON_POPUPS),
+    ("last", 15, 5, 1, LAST_POPUPS),
+]
+
 # (from this many working days, remark)
 STREAK_REMARKS = [
     (0, "mới nghỉ về, tươi bất thường"),
@@ -271,7 +299,7 @@ end run
 ALERT_SCRIPT = """
 on run argv
   tell me to activate
-  set answer to display dialog (item 2 of argv) with title (item 1 of argv) buttons {item 3 of argv, "OK"} default button "OK" giving up after (item 5 of argv) with icon caution
+  set answer to display dialog (item 2 of argv) with title (item 1 of argv) buttons {item 3 of argv, item 7 of argv} default button (item 7 of argv) giving up after (item 5 of argv) with icon caution
   if button returned of answer is (item 3 of argv) then do shell script quoted form of (item 6 of argv) & " " & (item 4 of argv)
 end run
 """
@@ -933,22 +961,46 @@ def checkout_alerts(day, now, state):
             sent.append("no_checkin")
             return [("HRS: no check-in yet", f"Shift {day.shift} has started", "Mute today", "--mute")]
         return []
-    if day.checked_out or not in_warning(day, now):
+    if day.checked_out:
         return []
     if now < day.target:
-        if "pre" in sent:
-            return []
-        sent.append("pre")
-        body = f"{span(day.target - now)} left, leave at {clock(day.target)}"
-        return [("HRS: prepare to check out", body, "Checked out", "--done")]
+        return early_popup(day, now, sent)
     last_repeat = parse_time(state.get("last_repeat"))
     if "at" in sent and last_repeat and now - last_repeat < REPEAT_EVERY:
         return []
     if "at" not in sent:
         sent.append("at")
     state["last_repeat"] = stamp(now)
-    body = f"9h reached at {clock(day.target)}, over by {span(now - day.target)}"
-    return [("HRS: time to check out", body, "Checked out", "--done")]
+    return [time_up_popup(day, now)]
+
+
+def popup_minute(day, name, earliest, latest):
+    """The minute picked for today: random between days, stable between the plugin's runs.
+
+    Starts one above latest because SwiftBar's refresh can come a few seconds late.
+    """
+    return random.Random(f"{day.checkin} {name}").randint(latest + 1, earliest)
+
+
+def early_popup(day, now, sent):
+    minutes = int((day.target - now).total_seconds() // 60)
+    for name, earliest, latest, give_up, popups in EARLY_POPUPS:
+        if name in sent or not give_up <= minutes <= popup_minute(day, name, earliest, latest):
+            continue
+        sent.append(name)
+        title, joke, leave, close = random.choice(popups)
+        body = f"{joke}\n\nCòn {span(day.target - now)}, {clock(day.target)} được về"
+        return [(title.format(minutes=minutes), body, leave, "--done", close)]
+    return []
+
+
+def time_up_popup(day, now):
+    """Goes through the jokes in a daily order, so repeats differ until all have been shown."""
+    order = random.Random(str(day.checkin)).sample(TIME_UP_POPUPS, len(TIME_UP_POPUPS))
+    over = now - day.target
+    title, joke, leave, close = order[int(over / REPEAT_EVERY) % len(order)]
+    late = f", lố {span(over)}" if over >= dt.timedelta(minutes=1) else ""
+    return title, f"{joke}\n\nĐủ 9h lúc {clock(day.target)}{late}", leave, "--done", close
 
 
 def form_alerts(now, state):
@@ -978,9 +1030,9 @@ def detach(command):
     subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
 
 
-def notify(title, body, button, action):
+def notify(title, body, button, action, close="OK"):
     detach(["afplay", ALERT_SOUND])
-    detach(["osascript", "-e", ALERT_SCRIPT, title, body, button, action, str(ALERT_SECONDS), PLUGIN_PATH])
+    detach(["osascript", "-e", ALERT_SCRIPT, title, body, button, action, str(ALERT_SECONDS), PLUGIN_PATH, close])
 
 
 def progress(day, now):
